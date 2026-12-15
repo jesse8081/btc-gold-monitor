@@ -3,9 +3,10 @@
 """股指期货（IC / IM）贴水跟踪日报生成器
 
 用法:
-    python3 track_basis.py                     # 按当天生成 reports/YYYY-MM-DD.md
+    python3 track_basis.py                     # 最近已收盘交易日 + 顺带回补最近 5 个缺口
     python3 track_basis.py --date 2026-10-21   # 补历史某日（只用该日及之前的数据）
     python3 track_basis.py --force             # 报告已存在时覆盖
+    python3 track_basis.py --backfill 0        # 关闭回补
     python3 track_basis.py --lookback 60       # 分位窗口（默认 60 个交易日）
 
 依赖: 仅标准库（urllib / json），GitHub Actions 无需 pip install。
@@ -48,6 +49,32 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 def today_cn():
     """服务器多为 UTC，按北京时间取当日，避免跨零点算错日期"""
     return datetime.now(CN_TZ).date()
+
+
+def latest_closed_day(dates=None):
+    """最近一个「已收盘」交易日。
+
+    以现货日线实际可用的日期为准，而不是自然日：
+    GitHub Actions 的 schedule 近几个月被延迟十几个小时（实测 15:10 的计划跑到次日
+    03:29/04:44/06:24/08:04），若仍按自然日取当天，延迟后落在盘前就只能 SKIP，
+    那一天的报告会永久缺失；落在盘中则会拿盘中价当收盘价生成假报告。
+    """
+    today = today_cn()
+    if dates is None:
+        try:
+            dates = sorted(fetch_spot_daily("sh000905"))
+        except Exception:                            # noqa: BLE001
+            return today
+    if not dates:
+        return today
+    now = datetime.now(CN_TZ)
+    today_s = today.strftime("%Y-%m-%d")
+    if today_s in dates and now.hour * 60 + now.minute >= 15 * 60 + 5:
+        return today                                 # 今日日线已出且已收盘
+    past = [d for d in dates if d < today_s]
+    if past:
+        return date.fromisoformat(past[-1])          # 盘中 / 盘前 / 当日数据未出
+    return date.fromisoformat(dates[-1])
 
 
 def http_get(url, referer=None, encoding="utf-8", timeout=20, retries=3):
@@ -339,8 +366,16 @@ def build_report(target, lookback):
                 "rate": rate, "ann": annualize(rate, days), "oi": oi, "vol": vol,
             })
 
-        # 移仓目标：下季合约（链上第 3 个）
-        target_row = rows_chain[2] if len(rows_chain) >= 3 else None
+        main_row = next(r for r in rows_chain if r["code"] == main_code)
+
+        # 移仓目标：主力之后最近的季月合约。
+        # 换月期主力自己可能就落在季月上（例如 12-15 主力已是 IC2703），此时若还按
+        # 「链上第 3 个」取，目标==主力 → gap=0 → 年化跨期价差为 None → 渲染 TypeError。
+        target_row = None
+        for r in rows_chain:
+            if r["days"] > main_row["days"] and r["exp"].month % 3 == 0:
+                target_row = r
+                break
 
         # 历史序列只对「主力」和「目标」两个合约取日线（省请求、降限流风险）
         n_failed = len(failed)
@@ -357,7 +392,7 @@ def build_report(target, lookback):
             errors.append(f"{product} 历史数据缺失: {', '.join(failed[n_failed:])}")
 
         # 主力合约的自身年化序列（近 N 日）
-        main_row = next(r for r in rows_chain if r["code"] == main_code)
+
         series = per_contract_series(daily.get(main_code, {}), spot_map, main_exp, tgt, lookback)
         cur_ann = main_row["ann"]
         pct = depth_percentile(cur_ann, [a for _, a in series])
@@ -491,8 +526,10 @@ def render(target, products, lookback):
         t = p["target"]
         if not t:
             continue
-        sp = (f"{t['spread'] * 100:+.2f}%（{t['spread_ann'] * 100:+.1f}%）"
-              if t.get("spread") is not None else "n/a")
+        if t.get("spread") is not None and t.get("spread_ann") is not None:
+            sp = f"{t['spread'] * 100:+.2f}%（{t['spread_ann'] * 100:+.1f}%）"
+        else:
+            sp = "n/a"
         tp = f"{p['target_pct']:.0f}%" if p["target_pct"] is not None else "n/a"
         mp = f"{p['pct']:.0f}%" if p["pct"] is not None else "n/a"
         ma = f"{abs(p['main']['ann']) * 100:.1f}%" if p["main"]["ann"] is not None else "n/a"
@@ -540,42 +577,25 @@ def render(target, products, lookback):
     return "\n".join(L) + "\n"
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--date", help="目标日期 YYYY-MM-DD，默认今天")
-    ap.add_argument("--outdir", default="reports")
-    ap.add_argument("--lookback", type=int, default=LOOKBACK_DAYS)
-    ap.add_argument("--force", action="store_true")
-    args = ap.parse_args()
-
-    target = (datetime.strptime(args.date, "%Y-%m-%d").date()
-              if args.date else today_cn())
-    path = os.path.join(args.outdir, target.strftime("%Y-%m-%d") + ".md")
-
-    # 先建目录：即使当日 SKIP 也要让 reports/ 存在，
-    # 否则 CI 里 `git add reports` 会因 pathspec 不存在直接 exit 128。
-    os.makedirs(args.outdir, exist_ok=True)
-
-    if os.path.exists(path) and not args.force:
-        print(f"SKIP 报告已存在: {path}")
-        return 0
+def emit(target, outdir, lookback, force):
+    """生成单日报告。返回 (状态, 说明)，状态 ∈ OK / SKIP / FAIL。"""
+    path = os.path.join(outdir, target.strftime("%Y-%m-%d") + ".md")
+    if os.path.exists(path) and not force:
+        return "SKIP", f"报告已存在: {path}"
 
     try:
-        products, errors = build_report(target, args.lookback)
+        products, errors = build_report(target, lookback)
     except Exception as e:                           # noqa: BLE001
-        print(f"FAIL {target} 生成失败: {type(e).__name__}: {e}")
         traceback.print_exc()
-        return 1
+        return "FAIL", f"{target} 生成失败: {type(e).__name__}: {e}"
     if not products:
         msg = "；".join(errors or ["无可用数据"])
         if any("无现货收盘" in e for e in errors):
-            print("SKIP " + msg)          # 非交易日 / 数据未就绪
-            return 0
-        print("FAIL " + msg)              # 数据源异常：要让 CI 变红，不能静默
-        return 1
+            return "SKIP", msg          # 非交易日 / 数据未就绪
+        return "FAIL", msg              # 数据源异常：要让 CI 变红，不能静默
 
     with open(path, "w", encoding="utf-8") as f:
-        f.write(render(target, products, args.lookback))
+        f.write(render(target, products, lookback))
     for e in errors:
         print(f"WARN {e}")
     print(f"OK {path}")
@@ -586,7 +606,60 @@ def main():
               f"深度分位 {p['pct']:.0f}% 剩 {m['days']}天 | "
               f"目标 {t['code'] if t else '-'} {_pct(t['ann'], True) if t else '-'} "
               f"分位 {tp} | {p['advice']}")
-    return 0
+    return "OK", path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--date", help="目标日期 YYYY-MM-DD，默认最近已收盘交易日")
+    ap.add_argument("--outdir", default="reports")
+    ap.add_argument("--lookback", type=int, default=LOOKBACK_DAYS)
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--backfill", type=int, default=5,
+                    help="未指定 --date 时，顺带回补最近缺失的 N 个交易日（默认 5，0=关闭）")
+    args = ap.parse_args()
+
+    # 先建目录：即使当日 SKIP 也要让 reports/ 存在，
+    # 否则 CI 里 `git add reports` 会因 pathspec 不存在直接 exit 128。
+    os.makedirs(args.outdir, exist_ok=True)
+
+    if args.date:
+        targets = [datetime.strptime(args.date, "%Y-%m-%d").date()]
+    else:
+        try:
+            spot_dates = sorted(fetch_spot_daily("sh000905"))
+        except Exception as e:                       # noqa: BLE001
+            print(f"WARN 现货日历拉取失败({type(e).__name__}: {e})，退回自然日")
+            spot_dates = []
+        t0 = latest_closed_day(spot_dates)
+        targets = [t0]
+        # 回补：GitHub cron 延迟会让某些天整段跳过，每次顺带补最近几个缺口
+        if args.backfill > 0 and spot_dates:
+            missing = []
+            for d in reversed(spot_dates):
+                dt = date.fromisoformat(d)
+                if dt >= t0:
+                    continue
+                if not os.path.exists(os.path.join(args.outdir, d + ".md")):
+                    missing.append(dt)
+                if len(missing) >= args.backfill:
+                    break
+            targets += missing
+
+    rc = 0
+    for i, tg in enumerate(targets):
+        status, msg = emit(tg, args.outdir, args.lookback, args.force)
+        if status == "OK":
+            continue
+        if status == "SKIP":
+            print(f"SKIP {msg}")
+            continue
+        if i == 0:
+            print(f"FAIL {msg}")
+            rc = 1
+        else:
+            print(f"WARN 回补 {tg} 失败: {msg}")
+    return rc
 
 
 if __name__ == "__main__":
