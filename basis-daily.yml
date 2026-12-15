@@ -1,0 +1,67 @@
+name: basis-daily
+
+# 15:10 / 17:10 / 19:10 北京时间 = 07:10 / 09:10 / 11:10 UTC。
+# GitHub 的 schedule 近几个月延迟严重（实测有拖 13~20 小时的），多排两个时点
+# 只是增加「当天能跑上」的概率；脚本已改成按最近已收盘交易日生成 + 自动回补缺口，
+# 所以跑晚了也不会丢数据，重复跑也只是 SKIP。
+on:
+  schedule:
+    - cron: "10 7,9,11 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "补历史日期 YYYY-MM-DD（留空=今天；填了就强制重算）"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: basis-daily
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 生成贴水日报
+        env:
+          IN_DATE: ${{ inputs.date }}
+        run: |
+          if [ -n "$IN_DATE" ]; then
+            python track_basis.py --date "$IN_DATE" --force
+          else
+            python track_basis.py
+          fi
+
+      - name: 提交报告
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 非交易日不产出文件，reports/ 可能根本不存在，直接 git add 会 exit 128
+          if [ -d reports ]; then git add -A reports; fi
+          if git diff --staged --quiet; then
+            echo "无新报告（非交易日或报告已存在）"
+            exit 0
+          fi
+          git commit -m "basis: $(date -u +%F)"
+          # 两次触发撞在同一分钟时，远端可能已被另一次推进：先 rebase 再 push，最多 4 次
+          for i in 1 2 3 4; do
+            if git push; then break; fi
+            if [ "$i" = "4" ]; then
+              echo "::error::push 失败（远端冲突或网络异常），重跑一次即可"
+              exit 1
+            fi
+            sleep $((i * 3))
+            git pull --rebase --autostash origin "main" || git rebase --abort
+          done
