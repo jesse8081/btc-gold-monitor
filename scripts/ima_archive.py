@@ -8,7 +8,7 @@
 用法：
   python scripts/ima_archive.py                    # 归档北京时间今天的报告（无则跳过）
   python scripts/ima_archive.py --date 2026-10-22  # 指定日期
-  python scripts/ima_archive.py --backfill 5       # 回补最近 5 天里缺的报告
+  python scripts/ima_archive.py --backfill 5       # 回补 reports/ 里最近 5 篇缺的报告
 
 环境变量：
   IMA_CLIENT_ID   IMA 开放平台 Client ID（必须）
@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 IMA_BASE = "https://ima.qq.com/openapi/wiki/v1"
 BJ_TZ = timezone(timedelta(hours=8))
@@ -341,7 +341,8 @@ def load_report(reports_dir, date_str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--date", help="只归档指定日期 YYYY-MM-DD")
-    parser.add_argument("--backfill", type=int, default=0, help="回补最近 N 天（自然日）里缺的报告")
+    parser.add_argument("--backfill", type=int, default=0,
+                        help="回补 reports/ 里最近 N 篇缺的报告（按已有报告日期倒序）")
     parser.add_argument("--reports-dir", default="reports")
     parser.add_argument("--kb-name", default=os.environ.get("IMA_KB_NAME", "投资"))
     parser.add_argument("--dry-run", action="store_true")
@@ -354,7 +355,19 @@ def main():
         except ValueError:
             raise SystemExit("--date 需要 YYYY-MM-DD 格式")
     elif args.backfill > 0:
-        targets = [today - timedelta(days=i) for i in range(args.backfill - 1, -1, -1)]
+        # 以 reports/ 里实际存在的报告为准：倒序取最近 N 篇。
+        # 这样中间断更几天也能一次补齐，周末/非交易日天然被忽略。
+        dates = []
+        if os.path.isdir(args.reports_dir):
+            dates = sorted(
+                (f[:-3] for f in os.listdir(args.reports_dir)
+                 if f.endswith(".md") and len(f) == 13),
+                reverse=True,
+            )[: args.backfill]
+        if dates:
+            targets = [date.fromisoformat(d) for d in sorted(dates)]
+        else:
+            targets = [today - timedelta(days=i) for i in range(args.backfill - 1, -1, -1)]
     else:
         targets = [today]
 
